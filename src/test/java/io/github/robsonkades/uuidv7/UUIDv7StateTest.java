@@ -1,22 +1,26 @@
 package io.github.robsonkades.uuidv7;
 
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.Assumptions;
-
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -65,17 +69,21 @@ class UUIDv7StateTest {
                     123, UUIDv7.TIMESTAMP_MASK, 7, UUIDv7.RAND_B_MASK - 1);
             long[] longs = new long[4];
             byte[] bytes = new byte[32];
-            assertThrows(IllegalStateException.class, () -> {
-                if (binary) {
-                    state.fill(bytes, 0, 2, UUIDv7.TIMESTAMP_MASK);
-                } else {
-                    state.fill(longs, 0, 2, UUIDv7.TIMESTAMP_MASK);
-                }
-            });
+            assertThrows(
+                    IllegalStateException.class, () -> {
+                        if (binary) {
+                            state.fill(bytes, 0, 2, UUIDv7.TIMESTAMP_MASK);
+                        } else {
+                            state.fill(longs, 0, 2, UUIDv7.TIMESTAMP_MASK);
+                        }
+                    }
+            );
             UUID expected = UUIDv7.assemble(UUIDv7.TIMESTAMP_MASK, 7, UUIDv7.RAND_B_MASK);
             ByteBuffer buffer = ByteBuffer.wrap(bytes);
-            assertEquals(expected, binary ? new UUID(buffer.getLong(), buffer.getLong())
-                    : new UUID(longs[0], longs[1]));
+            assertEquals(
+                    expected, binary ? new UUID(buffer.getLong(), buffer.getLong())
+                            : new UUID(longs[0], longs[1])
+            );
             assertEquals(0, binary ? buffer.getLong() : longs[2]);
             assertEquals(0, binary ? buffer.getLong() : longs[3]);
             assertThrows(IllegalStateException.class, () -> state.next(UUIDv7.TIMESTAMP_MASK));
@@ -118,17 +126,47 @@ class UUIDv7StateTest {
 
     @Test
     void unorderedModeUsesAll74BitsAndRefreshesAcrossBufferBoundaries() {
-        byte[] pattern = new byte[32];
-        Arrays.fill(pattern, 0, 16, (byte) -1);
+        byte[] pattern = new byte[512];
+        for (int i = 0; i < 51; i += 2) {
+            Arrays.fill(pattern, 10 * i, 10 * i + 10, (byte) -1);
+        }
         PatternRandom random = new PatternRandom(pattern);
         UUIDv7.SecureGeneratorState state = new UUIDv7.SecureGeneratorState(random);
-        for (int i = 0; i < 80; i++) {
-            long observed = 100 - i;
+        for (int i = 0; i < 103; i++) {
+            long observed = 102 - i;
             UUID uuid = state.nextUnordered(observed);
-            assertEquals(UUIDv7.assemble(observed, i % 2 == 0 ? UUIDv7.RAND_A_MASK : 0,
-                    i % 2 == 0 ? UUIDv7.RAND_B_MASK : 0), uuid);
+            boolean ones = (i % 51) % 2 == 0;
+            assertEquals(
+                    UUIDv7.assemble(
+                            observed, ones ? UUIDv7.RAND_A_MASK : 0,
+                            ones ? UUIDv7.RAND_B_MASK : 0
+                    ), uuid
+            );
+            assertEquals(1 + i / 51, random.refills);
         }
         assertEquals(3, random.refills);
+    }
+
+    @Test
+    void unorderedPayloadMapsEachRandomBitExactlyOnce() {
+        // With just one source bit set, every payload bit must be reachable
+        // exactly once. Six source bits are masked out by the field widths.
+        Set<UUID> payloads = new HashSet<>();
+        for (int bit = 0; bit < 80; bit++) {
+            byte[] input = new byte[10];
+            input[bit / 8] = (byte) (1 << (bit % 8));
+            UUIDv7.SecureGeneratorState state = new UUIDv7.SecureGeneratorState(new PatternRandom(input));
+            UUID value = state.nextUnordered(42);
+            assertEquals(7, value.version());
+            assertEquals(2, value.variant());
+            assertEquals(42, UUIDv7.extractUnixTimestamp(value));
+            int setBits = Integer.bitCount(UUIDv7.extractRandA(value)) + Long.bitCount(UUIDv7.extractRandB(value));
+            if (setBits != 0) {
+                assertEquals(1, setBits);
+                assertTrue(payloads.add(value));
+            }
+        }
+        assertEquals(74, payloads.size());
     }
 
     @Test
@@ -149,23 +187,87 @@ class UUIDv7StateTest {
         Arrays.fill(pattern, (byte) -1);
         PatternRandom random = new PatternRandom(pattern);
         UUIDv7.SecureGeneratorState state = new UUIDv7.SecureGeneratorState(random);
-        state.next(100); // 16 bytes for initial seeding
-        for (int i = 0; i < 247; i++) {
-            state.next(100); // 494 bytes for increments
+        state.next(100); // 10 bytes for initial seeding
+        for (int i = 0; i < 400; i++) {
+            state.next(100); // 500 bytes for increments
         }
         assertEquals(1, random.refills);
-        assertEquals(UUIDv7.assemble(99, UUIDv7.RAND_A_MASK, UUIDv7.RAND_B_MASK),
-                state.nextUnordered(99));
+        assertEquals(
+                UUIDv7.assemble(99, UUIDv7.RAND_A_MASK, UUIDv7.RAND_B_MASK),
+                state.nextUnordered(99)
+        );
         assertEquals(2, random.refills);
+    }
+
+    @Test
+    void incrementsUseAllFourTenBitGroupsAcrossRefills() {
+        // Four distinct groups, including the two endpoints, packed into five bytes.
+        byte[] bytes = new byte[512];
+        for (int i = 0; i < 510; i += 5) {
+            bytes[i] = (byte) 0xff;
+            bytes[i + 1] = (byte) 0xc0;
+            bytes[i + 2] = 0x10;
+            bytes[i + 3] = 0x08;
+            bytes[i + 4] = 0;
+        }
+        PatternRandom random = new PatternRandom(bytes);
+        UUIDv7.SecureGeneratorState state = new UUIDv7.SecureGeneratorState(random, 100, 0, 0);
+        int[] increments = {1, 3, 2, 1024};
+        long counter = 0;
+        for (int i = 0; i < 820; i++) {
+            counter += increments[i % 4];
+            assertEquals(counter, UUIDv7.extractRandB(state.next(100)));
+            assertEquals(1 + i / 408, random.refills);
+        }
+    }
+
+    @Test
+    void packedIncrementsSurviveAnInterleavedUnorderedRefill() {
+        byte[] pattern = new byte[512];
+        pattern[2] = 0x10;
+        pattern[3] = 0x08;
+        PatternRandom random = new PatternRandom(pattern);
+        UUIDv7.SecureGeneratorState state = new UUIDv7.SecureGeneratorState(random, 100, 7, 0);
+        assertEquals(1, UUIDv7.extractRandB(state.next(100)));
+        for (int i = 0; i < 51; i++) {
+            state.nextUnordered(101);
+        }
+        assertEquals(2, random.refills);
+        assertEquals(UUIDv7.assemble(100, 7, 4), state.next(99));
+        assertEquals(UUIDv7.assemble(100, 7, 6), state.next(99));
+    }
+
+    @Test
+    void failedSeedDoesNotCommitTimestampOrExposePartialEntropy() {
+        SecureRandom failing = new SecureRandom() {
+            private boolean first = true;
+
+            @Override
+            public void nextBytes(byte[] bytes) {
+                if (first) {
+                    first = false;
+                    bytes[0] = 1;
+                    throw new IllegalStateException("provider failed");
+                }
+                Arrays.fill(bytes, (byte) -1);
+            }
+        };
+        UUIDv7.SecureGeneratorState state = new UUIDv7.SecureGeneratorState(failing);
+        assertThrows(IllegalStateException.class, () -> state.next(100));
+        assertEquals(UUIDv7.assemble(100, UUIDv7.RAND_A_MASK, UUIDv7.RAND_B_SEED_MASK), state.next(100));
     }
 
     @Test
     void timestampNormalizationPreservesRepresentableBoundaries() {
         assertEquals(0, UUIDv7.extractUnixTimestamp(UUIDv7.assemble(-1, 0, 0)));
-        assertEquals(UUIDv7.TIMESTAMP_MASK,
-                UUIDv7.extractUnixTimestamp(UUIDv7.assemble(UUIDv7.TIMESTAMP_MASK, 0, 0)));
-        assertThrows(IllegalStateException.class,
-                () -> UUIDv7.assemble(UUIDv7.TIMESTAMP_MASK + 1, 0, 0));
+        assertEquals(
+                UUIDv7.TIMESTAMP_MASK,
+                UUIDv7.extractUnixTimestamp(UUIDv7.assemble(UUIDv7.TIMESTAMP_MASK, 0, 0))
+        );
+        assertThrows(
+                IllegalStateException.class,
+                () -> UUIDv7.assemble(UUIDv7.TIMESTAMP_MASK + 1, 0, 0)
+        );
     }
 
     @Test
@@ -199,6 +301,49 @@ class UUIDv7StateTest {
     }
 
     @Test
+    void bufferOutputsPreserveTheCallingThreadsSequences() {
+        checkBufferOutputs();
+        UUIDv7Generator generator = UUIDv7Generator.create();
+        UUID first = generator.next();
+        byte[] ascii = new byte[36];
+        generator.nextAscii(ascii, 0);
+        UUID second = UUID.fromString(new String(ascii, StandardCharsets.US_ASCII));
+        assertTrue(UUIDv7.compareUnsigned(first, second) < 0);
+        assertTrue(UUIDv7.compareUnsigned(second, generator.next()) < 0);
+        assertThrows(IndexOutOfBoundsException.class, () -> generator.nextAscii(ascii, 1));
+    }
+
+    private static void checkBufferOutputs() {
+        byte[] dst = new byte[38];
+        Arrays.fill(dst, (byte) -1);
+        UUID first = UUIDv7.randomUUID();
+        UUIDv7.randomUUIDAscii(dst, 1);
+        String text = new String(dst, 1, 36, StandardCharsets.US_ASCII);
+        UUID ascii = UUID.fromString(text);
+        assertEquals(ascii.toString(), text);
+        assertTrue(UUIDv7.compareUnsigned(first, ascii) < 0);
+        assertTrue(UUIDv7.compareUnsigned(ascii, UUIDv7.randomUUID()) < 0);
+        assertEquals(-1, dst[0]);
+        assertEquals(-1, dst[37]);
+
+        Arrays.fill(dst, (byte) -1);
+        UUID previous = UUIDv7.secureRandomUUID();
+        UUIDv7.secureMonotonicUUID(dst, 1);
+        UUIDv7.secureUnorderedUUID(dst, 17);
+        ByteBuffer reader = ByteBuffer.wrap(dst, 1, 32);
+        UUID ordered = new UUID(reader.getLong(), reader.getLong());
+        UUID unordered = new UUID(reader.getLong(), reader.getLong());
+        assertEquals(7, ordered.version());
+        assertEquals(2, ordered.variant());
+        assertEquals(7, unordered.version());
+        assertEquals(2, unordered.variant());
+        assertTrue(UUIDv7.compareUnsigned(previous, ordered) < 0);
+        assertTrue(UUIDv7.compareUnsigned(ordered, UUIDv7.secureMonotonicUUID()) < 0);
+        assertEquals(-1, dst[0]);
+        assertEquals(-1, dst[33]);
+    }
+
+    @Test
     @Timeout(value = 15, unit = TimeUnit.SECONDS)
     void virtualThreadsExerciseAllGenerationContracts() throws Exception {
         ExecutorService executor;
@@ -229,9 +374,12 @@ class UUIDv7StateTest {
                         assertTrue(UUIDv7.compareUnsigned(previous, current) < 0);
                         previous = current;
                     }
-                    assertTrue(UUIDv7.compareUnsigned(previous,
-                            UUID.fromString(UUIDv7.randomUUIDString())) < 0);
+                    assertTrue(UUIDv7.compareUnsigned(
+                            previous,
+                            UUID.fromString(UUIDv7.randomUUIDString())
+                    ) < 0);
                     securePublicAliasesShareAnOrderedSequence();
+                    checkBufferOutputs();
                 }));
             }
             for (Future<?> future : futures) {
@@ -243,18 +391,126 @@ class UUIDv7StateTest {
     }
 
     @Test
+    @Timeout(10)
+    void secureStripeCanUseLastPayloadDuringSlowRefill() throws Exception {
+        CountDownLatch filling = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        SecureRandom source = new SecureRandom() {
+            int fills;
+
+            @Override
+            public void nextBytes(byte[] bytes) {
+                Arrays.fill(bytes, (byte) ++fills);
+                if (fills == 2) {
+                    filling.countDown();
+                    try {
+                        assertTrue(release.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new AssertionError(e);
+                    }
+                }
+            }
+        };
+        UUIDv7.SecureStripe stripe = new UUIDv7.SecureStripe(new UUIDv7.SecureGeneratorState(source));
+        for (int i = 0; i < 50; i++) {
+            stripe.nextUnordered(100);
+        }
+        var pool = new ThreadPoolExecutor(2, 2, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(2));
+        try {
+            Future<UUID> producer = pool.submit(() -> stripe.nextUnordered(100));
+            assertTrue(filling.await(2, TimeUnit.SECONDS));
+            Future<UUID> tail = pool.submit(() -> stripe.next(101));
+            assertEquals(UUIDv7.assemble(101, 0x101, 0x0101010101010101L), tail.get(2, TimeUnit.SECONDS));
+            release.countDown();
+            assertEquals(UUIDv7.assemble(100, 0x202, 0x0202020202020202L), producer.get(2, TimeUnit.SECONDS));
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(2, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void failedStripeRefillDiscardsPartialOutputAndAllowsRetry() {
+        SecureRandom source = new SecureRandom() {
+            int fills;
+
+            @Override
+            public void nextBytes(byte[] bytes) {
+                if (++fills == 1) {
+                    bytes[0] = 0x0f;
+                    throw new IllegalStateException("provider failed");
+                }
+                Arrays.fill(bytes, (byte) 0);
+            }
+        };
+        UUIDv7.SecureStripe stripe = new UUIDv7.SecureStripe(new UUIDv7.SecureGeneratorState(source));
+        assertThrows(IllegalStateException.class, () -> stripe.next(100));
+        assertFalse(stripe.lock.isLocked());
+        assertEquals(UUIDv7.assemble(99, 0, 0), stripe.next(99));
+    }
+
+    @Test
+    @Timeout(15)
+    void sharedSecureStripeKeepsPayloadsDisjointUnderContention() throws Exception {
+        SecureRandom sequence = new SecureRandom() {
+            long next;
+
+            @Override
+            public void nextBytes(byte[] bytes) {
+                ByteBuffer block = ByteBuffer.wrap(bytes);
+                while (block.remaining() >= 10) {
+                    block.putShort((short) 0).putLong(++next);
+                }
+            }
+        };
+        UUIDv7.SecureStripe stripe = new UUIDv7.SecureStripe(new UUIDv7.SecureGeneratorState(sequence));
+        int threads = 8;
+        int count = 2048;
+        var pool = new ThreadPoolExecutor(threads, threads, 0, TimeUnit.SECONDS, new ArrayBlockingQueue<>(threads));
+        CountDownLatch start = new CountDownLatch(1);
+        Set<Long> seen = ConcurrentHashMap.newKeySet();
+        try {
+            List<Future<?>> workers = new ArrayList<>();
+            for (int t = 0; t < threads; t++) {
+                workers.add(pool.submit(() -> {
+                    assertTrue(start.await(2, TimeUnit.SECONDS));
+                    for (int i = 0; i < count; i++) {
+                        long payload = UUIDv7.extractRandB(stripe.nextUnordered(100));
+                        assertTrue(payload > 0 && payload <= threads * count);
+                        assertTrue(seen.add(payload));
+                    }
+                    return null;
+                }));
+            }
+            start.countDown();
+            for (Future<?> worker : workers) {
+                worker.get(10, TimeUnit.SECONDS);
+            }
+            assertEquals(threads * count, seen.size());
+        } finally {
+            start.countDown();
+            pool.shutdownNow();
+            assertTrue(pool.awaitTermination(2, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
     void stripeReleasesLockOnTimestampExhaustion() {
         for (boolean binary : new boolean[]{false, true}) {
             UUIDv7.FastStripe stripe = new UUIDv7.FastStripe();
             stripe.state.lastUnixTsMs = UUIDv7.TIMESTAMP_MASK;
             stripe.state.randB = UUIDv7.RAND_B_MASK - 1;
-            assertThrows(IllegalStateException.class, () -> {
-                if (binary) {
-                    stripe.fill(new byte[32], 0, 2, UUIDv7.TIMESTAMP_MASK);
-                } else {
-                    stripe.fill(new long[4], 0, 2, UUIDv7.TIMESTAMP_MASK);
-                }
-            });
+            assertThrows(
+                    IllegalStateException.class, () -> {
+                        if (binary) {
+                            stripe.fill(new byte[32], 0, 2, UUIDv7.TIMESTAMP_MASK);
+                        } else {
+                            stripe.fill(new long[4], 0, 2, UUIDv7.TIMESTAMP_MASK);
+                        }
+                    }
+            );
             assertFalse(stripe.lock.isLocked());
         }
     }

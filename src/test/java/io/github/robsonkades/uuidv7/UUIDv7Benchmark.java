@@ -1,5 +1,12 @@
 package io.github.robsonkades.uuidv7;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+
 import com.fasterxml.uuid.Generators;
 import com.fasterxml.uuid.impl.TimeBasedEpochGenerator;
 import com.github.f4b6a3.uuid.UuidCreator;
@@ -16,12 +23,6 @@ import org.openjdk.jmh.annotations.Setup;
 import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Threads;
 import org.openjdk.jmh.annotations.Warmup;
-
-import java.nio.ByteBuffer;
-import java.security.SecureRandom;
-import java.util.UUID;
-import java.util.concurrent.ThreadLocalRandom;
-import java.util.concurrent.TimeUnit;
 
 @State(Scope.Benchmark)
 @Warmup(iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS)
@@ -121,6 +122,55 @@ public class UUIDv7Benchmark {
         public final long[] longs = new long[2 * BATCH_SIZE];
         public final byte[] bytes = new byte[16 * BATCH_SIZE];
         public final UUIDv7Generator generator = UUIDv7Generator.create();
+    }
+
+    @Benchmark
+    public byte[] fillOne(ThreadBuffers buffers) {
+        UUIDv7.fill(buffers.bytes, 0, 1);
+        return buffers.bytes;
+    }
+
+    @Benchmark
+    public byte[] fastViaUuid(ThreadBuffers buffers) {
+        UUIDv7.writeBytes(UUIDv7.randomUUID(), buffers.bytes, 0);
+        return buffers.bytes;
+    }
+
+    @Benchmark
+    public byte[] monotonicBytes(ThreadBuffers buffers) {
+        UUIDv7.secureMonotonicUUID(buffers.bytes, 0);
+        return buffers.bytes;
+    }
+
+    @Benchmark
+    public byte[] monotonicViaUuid(ThreadBuffers buffers) {
+        UUIDv7.writeBytes(UUIDv7.secureMonotonicUUID(), buffers.bytes, 0);
+        return buffers.bytes;
+    }
+
+    @Benchmark
+    public byte[] unorderedBytes(ThreadBuffers buffers) {
+        UUIDv7.secureUnorderedUUID(buffers.bytes, 0);
+        return buffers.bytes;
+    }
+
+    @Benchmark
+    public byte[] unorderedViaUuid(ThreadBuffers buffers) {
+        UUIDv7.writeBytes(UUIDv7.secureUnorderedUUID(), buffers.bytes, 0);
+        return buffers.bytes;
+    }
+
+    @Benchmark
+    public byte[] fastAscii(ThreadBuffers buffers) {
+        UUIDv7.randomUUIDAscii(buffers.bytes, 0);
+        return buffers.bytes;
+    }
+
+    @Benchmark
+    public byte[] fastAsciiViaString(ThreadBuffers buffers) {
+        byte[] text = UUIDv7.randomUUIDString().getBytes(StandardCharsets.US_ASCII);
+        System.arraycopy(text, 0, buffers.bytes, 0, text.length);
+        return buffers.bytes;
     }
 
     @Benchmark

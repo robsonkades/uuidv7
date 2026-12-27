@@ -1,10 +1,15 @@
 /**
- * UUIDv7 generation, as a named JPMS module.
+ * Generates time-ordered UUIDs using the version 7 layout of
+ * <a href="https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7">RFC 9562</a>.
  *
- * <p>The descriptor exists so that consumers on the module path name this library by a stable
- * identifier. Without it the module name is derived from the jar's FILE NAME, which is not a
- * contract: the compiler warns against publishing anything that requires such a module, and a
- * consumer's module graph would break on a rename.
+ * <p>Applications on the module path can add the following directive to
+ * {@code module-info.java}.</p>
+ * <pre>{@code
+ * requires io.github.robsonkades.uuidv7;
+ * }</pre>
+ *
+ * @see io.github.robsonkades.uuidv7.UUIDv7
+ * @see io.github.robsonkades.uuidv7.UUIDv7Generator
  */
 module io.github.robsonkades.uuidv7 {
     exports io.github.robsonkades.uuidv7;

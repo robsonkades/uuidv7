@@ -9,90 +9,56 @@ import java.security.SecureRandom;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.LockSupport;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * Static factory for generating UUID version 7 values.
+ * Thread-safe factories and encoders for UUID version 7.
  *
- * <p>This implementation follows the UUIDv7 layout defined by RFC 9562:
- * a 48-bit Unix epoch timestamp in milliseconds in the most significant bits,
- * the version and variant fields mandated by the specification, and 74 bits
- * available for uniqueness and monotonic sequencing.</p>
- *
- * <p>The class exposes the following generation strategies:</p>
- * <ul>
- *   <li>{@link #randomUUID()} favors throughput and scalability. It uses
- *   per-thread state, avoids shared hot-path contention, and guarantees that
- *   values produced by the same thread remain strictly increasing even when
- *   multiple UUIDs are created within the same millisecond.</li>
- *   <li>{@link #randomUUIDString()} produces the canonical 36-character string
- *   form through the JDK UUID formatter.</li>
- *   <li>{@link #fill(long[], int, int)} and {@link #fill(byte[], int, int)}
- *   generate UUIDs in bulk with zero allocations, amortizing clock reads and
- *   per-thread state lookups across the whole batch.</li>
- *   <li>{@link #secureMonotonicUUID()} uses secure entropy for seeds and
- *   bounded random increments, preserving ordering per thread.</li>
- *   <li>{@link #secureUnorderedUUID()} draws all 74 payload bits from
- *   {@link SecureRandom} for every UUID, without monotonic sequencing.</li>
- * </ul>
- *
- * <p>For callers that already confine work to a single thread (event loops,
- * actors, partitioned pipelines), {@link UUIDv7Generator} offers an instance
- * API without the per-call {@link ThreadLocal} lookup.</p>
- *
- * <p>Bulk allocation claims describe warmed-up generation into caller-owned
- * buffers. Initial state creation and contended lock bookkeeping can allocate;
- * no per-UUID objects or temporary batch arrays are created by the bulk API.</p>
- *
- * <p>All static methods are thread-safe, including when invoked from virtual
- * threads: virtual threads are transparently routed to a striped pool of
- * generator states so that neither per-thread state churn nor per-thread
- * {@link SecureRandom} construction can degrade throughput. Ordering
- * guarantees are intentionally local: this implementation avoids a single
- * global sequencer in order to preserve multicore scalability, so it does not
- * attempt to impose a total order across all threads.</p>
- *
- * <p>Since the UUIDv7 timestamp has millisecond granularity, the wall clock
- * only needs to be observed once per millisecond. Setting the system property
- * {@value #CACHED_CLOCK_PROPERTY} to {@code true} enables a cached clock
- * updated by a daemon thread roughly every 0.5&nbsp;ms, replacing the
- * {@link System#currentTimeMillis()} call on the hot path with a plain
- * volatile read. The timestamp is approximate: scheduling and JVM pauses can
- * delay updates, with no fixed upper bound on staleness. Monotonic generators
- * retain their ordering guarantees even while the cached time is unchanged.</p>
- *
- * <p>For monotonic generators, edge conditions are handled defensively.
- * If the observed wall clock moves
- * backwards, generation continues from the last emitted timestamp and advances
- * the monotonic state instead of emitting a smaller UUID. Following the
- * counter-seeding guidance of RFC 9562 Section 6.2, the two most significant
- * bits of the monotonic {@code rand_b} counter are seeded to zero, which
- * guarantees at least 2^60 counter positions of headroom per millisecond; if the
- * counter space is nevertheless exhausted, the generator advances to the next
- * logical millisecond rather than knowingly wrapping and returning a duplicate
- * value.</p>
- *
- * <p>UUIDv7 exposes creation time by design. Even when the secure generation
- * path is used, these identifiers should not be treated as authentication
- * tokens, bearer secrets, or opaque security credentials.</p>
- *
- * <p>GraalVM native image: this package must be initialized at run time so
- * that random seeds are not frozen into the image heap at build time. The
- * published JAR embeds the required {@code native-image.properties}, so no
- * extra configuration is needed by users.</p>
- *
- * <p>Example usage:</p>
+ * <p>Use the fast sequence for database keys, event IDs and batches.
+ * To encode one ID in two formats, call {@link #randomUUID()} once,
+ * then pass the result to {@link #writeBytes(UUID, byte[], int)} and
+ * {@link #writeAscii(UUID, byte[], int)}.</p>
  * <pre>{@code
  * UUID id = UUIDv7.randomUUID();
- * String key = UUIDv7.randomUUIDString();
- * UUID secureId = UUIDv7.secureRandomUUID();
- *
- * long[] batch = new long[2 * 1024];
- * UUIDv7.fill(batch, 0, 1024); // 1024 UUIDs, zero allocations
+ * byte[] record = new byte[16 + 36];
+ * UUIDv7.writeBytes(id, record, 0);
+ * UUIDv7.writeAscii(id, record, 16);
  * }</pre>
  *
- * @see <a href="https://www.rfc-editor.org/rfc/rfc9562.html">RFC 9562</a>
+ * <h2>Ordering and randomness</h2>
+ * <ul>
+ *   <li>{@link #randomUUID()}, {@link #randomUUIDString()},
+ *   {@link #randomUUIDAscii(byte[], int)} and both {@code fill} overloads
+ *   share a fast, non-cryptographic sequence.</li>
+ *   <li>{@link #secureMonotonicUUID()}, its binary overload and
+ *   {@link #secureRandomUUID()} share a separate sequence with
+ *   {@link SecureRandom} seeds and bounded random increments.</li>
+ *   <li>{@link #secureUnorderedUUID()} and its binary overload draw
+ *   74 fresh random payload bits per UUID and provide no ordering.</li>
+ * </ul>
+ * <p>Within each monotonic sequence, successive values from one calling
+ * thread strictly increase in unsigned byte order, even if the clock
+ * moves backwards. Counter exhaustion advances the logical timestamp
+ * by one millisecond. There is no total order across threads, sequences
+ * or processes. All modes expose a timestamp. Do not use these identifiers
+ * as bearer tokens.</p>
+ *
+ * <h2>Concurrency and buffers</h2>
+ * <p>Platform threads use thread-local state. Virtual threads on Java 21+
+ * share a fixed set of states protected by locks. Calls can block on a
+ * shared state or an entropy provider. Give each writer exclusive access
+ * to its destination range until the call returns. Array methods check
+ * the range before generating or writing a value.</p>
+ *
+ * <h2>Clock</h2>
+ * <p>The default clock is {@link System#currentTimeMillis()}. The optional
+ * {@link #CACHED_CLOCK_PROPERTY cached clock} trades timestamp freshness
+ * for fewer calls to the system clock.</p>
+ *
+ * @see UUIDv7Generator
+ * @see <a href="https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7">RFC 9562, UUIDv7 layout</a>
  */
 public final class UUIDv7 {
 
@@ -102,19 +68,22 @@ public final class UUIDv7 {
 
     /**
      * Seed mask for the monotonic {@code rand_b} counter. Per RFC 9562
-     * Section 6.2 (fixed-length dedicated counter seeding), the two most
-     * significant counter bits are seeded to zero so that every millisecond
-     * starts with at least 2^60 increments of guaranteed headroom, making
-     * counter rollover unreachable in practice.
+     * Section 6.2, the two most significant counter bits start at zero,
+     * leaving room for at least 2^60 unit increments. Secure monotonic
+     * steps may consume more than one counter position.
      */
     static final long RAND_B_SEED_MASK = RAND_B_MASK >>> 2;
 
     /**
-     * Name of the boolean system property that enables the cached millisecond
-     * clock ({@code io.github.robsonkades.uuidv7.cachedClock}). When enabled, a
-     * daemon thread refreshes a volatile timestamp roughly every 0.5&nbsp;ms
-     * and the generators read that instead of calling
-     * {@link System#currentTimeMillis()} on every UUID.
+     * System property that enables a shared cached clock, disabled by default.
+     * Set {@value} to {@code true} before the first clock access. The library
+     * reads the property once using {@link Boolean#getBoolean(String)}.
+     *
+     * <p>The daemon requests a pause of 0.5 ms between updates. Scheduling
+     * delays and JVM pauses leave timestamp staleness unbounded. This setting
+     * affects every generator in the same loaded copy of the library.</p>
+     *
+     * @see #shutdownCachedClock()
      */
     public static final String CACHED_CLOCK_PROPERTY = "io.github.robsonkades.uuidv7.cachedClock";
 
@@ -124,6 +93,8 @@ public final class UUIDv7 {
 
     static final VarHandle LONG_BE =
             MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
+    private static final VarHandle INT_BE =
+            MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.BIG_ENDIAN);
 
     private static final ThreadLocal<GeneratorState> FAST_STATE =
             ThreadLocal.withInitial(UUIDv7::newGeneratorState);
@@ -135,27 +106,15 @@ public final class UUIDv7 {
     }
 
     /**
-     * Generates a UUIDv7 optimized for throughput.
+     * Generates the next UUIDv7 in the calling thread's fast sequence.
+     * The counter advances by one within a logical millisecond, so successive
+     * values are predictable.
      *
-     * <p>This method uses a per-thread generator state backed by a fast
-     * non-cryptographic mixing function. It avoids global locks, shared atomics,
-     * temporary buffers, and other coordination points that would otherwise
-     * limit throughput under contention. Virtual threads are routed to a
-     * striped pool of states instead of per-thread state.</p>
-     *
-     * <p>Within a single thread, values are strictly increasing even when
-     * several UUIDs are created during the same millisecond. Across different
-     * threads, the values remain RFC-compliant and practically unique, but no
-     * total ordering across threads is promised.</p>
-     *
-     * <p>This is the recommended API for database keys, event identifiers,
-     * distributed tracing identifiers, and other latency-sensitive use cases
-     * where very high allocation rates matter more than cryptographic
-     * unpredictability.</p>
-     *
-     * @return a new RFC 9562-compliant UUIDv7
-     * @throws IllegalStateException if the system time exceeds the representable
-     *         48-bit UUIDv7 timestamp range
+     * @return a new UUIDv7
+     * @throws IllegalStateException if the timestamp exceeds 48 bits or the
+     *                               counter overflows at the maximum timestamp
+     * @see #fill(byte[], int, int)
+     * @see #secureUnorderedUUID()
      */
     public static UUID randomUUID() {
         long unixTsMs = currentUnixTimestamp();
@@ -166,16 +125,12 @@ public final class UUIDv7 {
     }
 
     /**
-     * Generates a UUIDv7 and returns its canonical 36-character string form.
+     * Generates the next fast UUIDv7 and formats it with {@link UUID#toString()}.
      *
-     * <p>Equivalent to {@code randomUUID().toString()}. It delegates canonical
-     * formatting to the JDK, whose compact-string implementation is optimized
-     * for the active Java release.</p>
-     *
-     * @return the canonical lowercase hexadecimal representation of a new
-     *         RFC 9562-compliant UUIDv7
-     * @throws IllegalStateException if the system time exceeds the representable
-     *         48-bit UUIDv7 timestamp range
+     * @return a canonical 36-character lowercase UUID string including hyphens
+     * @throws IllegalStateException if the timestamp exceeds 48 bits or the
+     *                               counter overflows at the maximum timestamp
+     * @see #randomUUIDAscii(byte[], int)
      */
     public static String randomUUIDString() {
         long unixTsMs = currentUnixTimestamp();
@@ -188,21 +143,66 @@ public final class UUIDv7 {
     }
 
     /**
-     * Generates {@code count} UUIDv7 values into {@code dst} as
-     * {@code (mostSignificantBits, leastSignificantBits)} pairs, starting at
-     * {@code offset}. Writes {@code 2 * count} longs and allocates nothing.
-     *
-     * <p>The wall clock is read once for the whole batch and the generated
-     * values are strictly increasing within the batch, so this is the highest
-     * throughput API offered by this class.</p>
+     * Writes the next value of the {@link #randomUUID()} sequence directly
+     * as 36 lowercase ASCII bytes, including hyphens, without a terminator.
      *
      * @param dst    destination array
-     * @param offset index of the first long written
+     * @param offset index of the first byte to write
+     * @throws NullPointerException      if {@code dst} is null
+     * @throws IndexOutOfBoundsException if the 36-byte range is outside {@code dst}
+     * @throws IllegalStateException     if the timestamp exceeds 48 bits or the
+     *                                   counter overflows at the maximum timestamp
+     * @see #writeAscii(UUID, byte[], int)
+     * @since 1.4.0
+     */
+    public static void randomUUIDAscii(byte[] dst, int offset) {
+        Objects.checkFromIndexSize(offset, 36, dst.length);
+        long unixTsMs = currentUnixTimestamp();
+        if (VirtualThreads.current()) {
+            FastStripes.stripe().format(unixTsMs, dst, offset);
+        } else {
+            GeneratorState state = FAST_STATE.get();
+            state.advance(unixTsMs);
+            writeAscii(state.msb(), state.lsb(), dst, offset);
+        }
+    }
+
+    /**
+     * Encodes an existing UUID of any version as 36 lowercase ASCII bytes,
+     * including hyphens, without a terminator. Leaves all sequences unchanged.
+     *
+     * @param uuid   value to encode
+     * @param dst    destination array
+     * @param offset index of the first byte to write
+     * @throws NullPointerException      if {@code uuid} or {@code dst} is null
+     * @throws IndexOutOfBoundsException if the 36-byte range is outside {@code dst}
+     * @see #writeBytes(UUID, byte[], int)
+     * @since 1.4.0
+     */
+    public static void writeAscii(UUID uuid, byte[] dst, int offset) {
+        Objects.checkFromIndexSize(offset, 36, dst.length);
+        writeAscii(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits(), dst, offset);
+    }
+
+    /**
+     * Writes {@code count} successive UUIDs from the fast sequence as
+     * pairs of longs, most significant bits first. The offset counts longs.
+     * Each pair can be passed directly to {@link UUID#UUID(long, long)}.
+     *
+     * <p>A nonempty batch reads the clock once. A zero count checks the
+     * offset and leaves the sequence unchanged. If the logical timestamp
+     * range runs out mid-batch, a prefix may already have been written.</p>
+     *
+     * @param dst    destination array
+     * @param offset index of the first long to write
      * @param count  number of UUIDs to generate
-     * @throws IndexOutOfBoundsException if the range
-     *         {@code [offset, offset + 2 * count)} is not within {@code dst}
-     * @throws IllegalStateException if the system time exceeds the representable
-     *         48-bit UUIDv7 timestamp range
+     * @throws NullPointerException      if {@code dst} is null
+     * @throws ArithmeticException       if {@code 2 * count} overflows an {@code int}
+     * @throws IndexOutOfBoundsException if {@code count} is negative or the
+     *                                   range {@code [offset, offset + 2 * count)} is outside {@code dst}
+     * @throws IllegalStateException     if the timestamp exceeds 48 bits or the
+     *                                   counter overflows at the maximum timestamp
+     * @see #fill(byte[], int, int)
      */
     public static void fill(long[] dst, int offset, int count) {
         Objects.checkFromIndexSize(offset, Math.multiplyExact(count, 2), dst.length);
@@ -218,20 +218,24 @@ public final class UUIDv7 {
     }
 
     /**
-     * Generates {@code count} UUIDv7 values into {@code dst} in the RFC 9562
-     * big-endian binary layout (16 bytes per UUID), starting at {@code offset}.
-     * Writes {@code 16 * count} bytes and allocates nothing.
+     * Writes {@code count} successive UUIDs from the fast sequence as
+     * 16-byte big-endian records. The offset counts bytes.
+     * Use {@code count = 1} for a single binary UUID.
      *
-     * <p>The wall clock is read once for the whole batch and the generated
-     * values are strictly increasing within the batch.</p>
+     * <p>A nonempty batch reads the clock once. A zero count checks the
+     * offset and leaves the sequence unchanged. If the logical timestamp
+     * range runs out mid-batch, a prefix may already have been written.</p>
      *
      * @param dst    destination array
-     * @param offset index of the first byte written
+     * @param offset index of the first byte to write
      * @param count  number of UUIDs to generate
-     * @throws IndexOutOfBoundsException if the range
-     *         {@code [offset, offset + 16 * count)} is not within {@code dst}
-     * @throws IllegalStateException if the system time exceeds the representable
-     *         48-bit UUIDv7 timestamp range
+     * @throws NullPointerException      if {@code dst} is null
+     * @throws ArithmeticException       if {@code 16 * count} overflows an {@code int}
+     * @throws IndexOutOfBoundsException if {@code count} is negative or the
+     *                                   range {@code [offset, offset + 16 * count)} is outside {@code dst}
+     * @throws IllegalStateException     if the timestamp exceeds 48 bits or the
+     *                                   counter overflows at the maximum timestamp
+     * @see #fill(long[], int, int)
      */
     public static void fill(byte[] dst, int offset, int count) {
         Objects.checkFromIndexSize(offset, Math.multiplyExact(count, 16), dst.length);
@@ -247,46 +251,32 @@ public final class UUIDv7 {
     }
 
     /**
-     * Generates a UUIDv7 using {@link SecureRandom}-backed entropy.
-     * This is the compatibility alias for {@link #secureMonotonicUUID()},
-     * including its bounded-increment predictability. It does not draw a fresh
-     * 74-bit random payload on every call; see {@link #secureUnorderedUUID()}.
+     * Compatibility alias for {@link #secureMonotonicUUID()}. Both names
+     * advance the same sequence with bounded random increments. For a fresh
+     * 74-bit payload on each call, use {@link #secureUnorderedUUID()}.
      *
-     * <p>This method preserves the same RFC 9562 bit layout as
-     * {@link #randomUUID()}, but it draws the random fields from a per-thread
-     * {@link SecureRandom}. Entropy is fetched in 512-byte blocks and buffered
-     * in the per-thread state, amortizing the provider and lock costs of
-     * {@link SecureRandom} over many UUIDs; note that this keeps a small block
-     * of random material resident in the heap between calls. Virtual threads
-     * are routed to a striped pool so that no {@link SecureRandom} instance is
-     * ever constructed per virtual thread.</p>
-     *
-     * <p>Use this method only when stronger entropy properties are required for
-     * the UUID payload itself. It is still not a substitute for dedicated secret
-     * generation because UUIDv7 embeds the creation timestamp by design.</p>
-     *
-     * @return a new RFC 9562-compliant UUIDv7 generated from a secure entropy
-     *         source
-     * @throws IllegalStateException if the system time exceeds the representable
-     *         48-bit UUIDv7 timestamp range
+     * @return the next UUIDv7 in the secure monotonic sequence
+     * @throws IllegalStateException if the timestamp exceeds 48 bits or the
+     *                               counter overflows at the maximum timestamp
      */
     public static UUID secureRandomUUID() {
         return secureMonotonicUUID();
     }
 
     /**
-     * Generates a UUIDv7 with secure seeds and monotonic random increments.
-     * Values from this method and {@link #secureRandomUUID()} share the same
-     * sequence, strictly increasing per calling thread.
+     * Generates the next UUIDv7 in the calling thread's secure monotonic
+     * sequence using buffered {@link SecureRandom} output.
      *
-     * <p>Within one logical millisecond, the next value from the same state
-     * advances by 1 to 1024 unless the counter overflows. Observing a value
-     * therefore narrows the next value to at most 1024 candidates in that case.
-     * Use {@link #secureUnorderedUUID()} when fresh random payloads matter
-     * more than same-millisecond ordering. Neither API is a token generator.</p>
+     * <p>Within one logical millisecond, each step adds 1 to 1024 to the
+     * counter. Unless it overflows, the immediately following value from
+     * that state has at most 1024 possibilities. Other virtual threads
+     * sharing the state can consume intervening values.</p>
      *
-     * @return a monotonic UUIDv7 backed by secure entropy
-     * @throws IllegalStateException if the timestamp range is exhausted
+     * @return a new UUIDv7 with a securely seeded counter
+     * @throws IllegalStateException if the timestamp exceeds 48 bits or the
+     *                               counter overflows at the maximum timestamp
+     * @see #secureMonotonicUUID(byte[], int)
+     * @see #secureUnorderedUUID()
      */
     public static UUID secureMonotonicUUID() {
         long unixTsMs = currentUnixTimestamp();
@@ -297,14 +287,38 @@ public final class UUIDv7 {
     }
 
     /**
-     * Generates a UUIDv7 with 74 fresh random payload bits from buffered
-     * {@link SecureRandom} output. No monotonic ordering is promised, including
-     * within one millisecond or across clock rollback. The timestamp uses the
-     * configured wall clock; it is not clamped to a previous UUID's timestamp.
-     * Calls do not advance the secure monotonic sequence.
+     * Writes the next value of the {@link #secureMonotonicUUID()} sequence
+     * directly as 16 big-endian bytes. The same bounded increments apply.
      *
-     * @return a UUIDv7 with a freshly randomized payload
-     * @throws IllegalStateException if the timestamp exceeds the 48-bit range
+     * @param dst    destination array
+     * @param offset index of the first byte to write
+     * @throws NullPointerException      if {@code dst} is null
+     * @throws IndexOutOfBoundsException if the 16-byte range is outside {@code dst}
+     * @throws IllegalStateException     if the timestamp exceeds 48 bits or the
+     *                                   counter overflows at the maximum timestamp
+     * @since 1.4.0
+     */
+    public static void secureMonotonicUUID(byte[] dst, int offset) {
+        Objects.checkFromIndexSize(offset, 16, dst.length);
+        long unixTsMs = currentUnixTimestamp();
+        if (VirtualThreads.current()) {
+            SecureStripes.stripe().generate(unixTsMs, false, dst, offset);
+        } else {
+            SecureGeneratorState state = SECURE_STATE.get();
+            state.advance(unixTsMs);
+            writeBytes(state.msb(), state.lsb(), dst, offset);
+        }
+    }
+
+    /**
+     * Generates a UUIDv7 with 74 fresh payload bits from buffered
+     * {@link SecureRandom} output. The timestamp follows the configured
+     * clock, including backward jumps. This method leaves the monotonic
+     * sequences unchanged.
+     *
+     * @return a UUIDv7 with a freshly randomized payload and no ordering guarantee
+     * @throws IllegalStateException if the timestamp exceeds 48 bits
+     * @see #secureUnorderedUUID(byte[], int)
      */
     public static UUID secureUnorderedUUID() {
         long unixTsMs = currentUnixTimestamp();
@@ -312,6 +326,51 @@ public final class UUIDv7 {
             return SecureStripes.stripe().nextUnordered(unixTsMs);
         }
         return SECURE_STATE.get().nextUnordered(unixTsMs);
+    }
+
+    /**
+     * Writes a new {@link #secureUnorderedUUID()} directly as 16 big-endian
+     * bytes. Each value has 74 fresh payload bits and no ordering guarantee.
+     *
+     * @param dst    destination array
+     * @param offset index of the first byte to write
+     * @throws NullPointerException      if {@code dst} is null
+     * @throws IndexOutOfBoundsException if the 16-byte range is outside {@code dst}
+     * @throws IllegalStateException     if the timestamp exceeds 48 bits
+     * @since 1.4.0
+     */
+    public static void secureUnorderedUUID(byte[] dst, int offset) {
+        Objects.checkFromIndexSize(offset, 16, dst.length);
+        long unixTsMs = currentUnixTimestamp();
+        if (VirtualThreads.current()) {
+            SecureStripes.stripe().generate(unixTsMs, true, dst, offset);
+        } else {
+            SecureGeneratorState state = SECURE_STATE.get();
+            int start = state.take(SecureGeneratorState.PAYLOAD_BYTES);
+            writeBytes(state.unorderedMsb(unixTsMs, start), state.unorderedLsb(start), dst, offset);
+        }
+    }
+
+    /**
+     * Encodes an existing UUID of any version as 16 big-endian bytes, most
+     * significant half first. Leaves all sequences unchanged.
+     *
+     * @param uuid   value to encode
+     * @param dst    destination array
+     * @param offset index of the first byte to write
+     * @throws NullPointerException      if {@code uuid} or {@code dst} is null
+     * @throws IndexOutOfBoundsException if the 16-byte range is outside {@code dst}
+     * @see #writeAscii(UUID, byte[], int)
+     * @since 1.4.0
+     */
+    public static void writeBytes(UUID uuid, byte[] dst, int offset) {
+        Objects.checkFromIndexSize(offset, 16, dst.length);
+        writeBytes(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits(), dst, offset);
+    }
+
+    private static void writeBytes(long msb, long lsb, byte[] dst, int offset) {
+        LONG_BE.set(dst, offset, msb);
+        LONG_BE.set(dst, offset + 8, lsb);
     }
 
     static UUID assemble(long unixTsMs, int randA, long randB) {
@@ -383,6 +442,39 @@ public final class UUIDv7 {
         return new UUID(msb, lsb).toString();
     }
 
+    static void writeAscii(long msb, long lsb, byte[] dst, int offset) {
+        writeHex(msb >>> 32, dst, offset, 8);
+        dst[offset + 8] = '-';
+        writeHex(msb >>> 16, dst, offset + 9, 4);
+        dst[offset + 13] = '-';
+        writeHex(msb, dst, offset + 14, 4);
+        dst[offset + 18] = '-';
+        writeHex(lsb >>> 48, dst, offset + 19, 4);
+        dst[offset + 23] = '-';
+        writeHex(lsb, dst, offset + 24, 12);
+    }
+
+    private static void writeHex(long value, byte[] dst, int offset, int digits) {
+        for (int i = digits - 2; i >= 0; i -= 2) {
+            Hex.SHORT_BE.set(dst, offset + i, Hex.PAIRS[(int) value & 0xff]);
+            value >>>= 8;
+        }
+    }
+
+    // Initialized only by callers writing directly to ASCII buffers.
+    private static final class Hex {
+        static final VarHandle SHORT_BE =
+                MethodHandles.byteArrayViewVarHandle(short[].class, ByteOrder.BIG_ENDIAN);
+        static final short[] PAIRS = new short[256];
+
+        static {
+            String digits = "0123456789abcdef";
+            for (int i = 0; i < PAIRS.length; i++) {
+                PAIRS[i] = (short) ((digits.charAt(i >>> 4) << 8) | digits.charAt(i & 15));
+            }
+        }
+    }
+
     private static void writeBatch(long[] dst, int offset, int count, long msb, long firstLsb) {
         for (int i = 0; i < count; i++) {
             dst[offset++] = msb;
@@ -418,37 +510,74 @@ public final class UUIDv7 {
     }
 
     /**
-     * Clock indirection. {@code CACHED} is a JIT-time constant after class
-     * initialization, so the untaken branch is eliminated from compiled code.
+     * Permanently switches this loaded copy of the library to the system
+     * clock and signals the optional daemon to stop. The call returns
+     * without waiting for the thread to exit. Repeated calls are safe.
+     *
+     * <p>Call this before unloading a private copy of the library if the
+     * cached clock is enabled. All generators sharing that copy observe
+     * the change. Existing monotonic sequences retain their state.</p>
+     *
+     * @see #CACHED_CLOCK_PROPERTY
+     * @since 1.4.0
      */
-    private static final class WallClock {
-        static final boolean CACHED = Boolean.getBoolean(CACHED_CLOCK_PROPERTY);
-
-        static long now() {
-            return CACHED ? Ticker.nowMillis : System.currentTimeMillis();
+    public static void shutdownCachedClock() {
+        if (WallClock.CACHE != null) {
+            WallClock.CACHE.close();
         }
     }
 
-    /**
-     * Lazy holder for the cached clock. Only initialized (and only starts its
-     * daemon thread) when the cached clock property is enabled and the first
-     * UUID is generated. The volatile read on the hot path compiles to a plain
-     * load on x86; the cache line is shared read-mostly and invalidated once
-     * per refresh, so cross-core coherence traffic is negligible.
-     */
-    private static final class Ticker {
-        static volatile long nowMillis = System.currentTimeMillis();
+    private static final class WallClock {
+        static final Ticker CACHE = Boolean.getBoolean(CACHED_CLOCK_PROPERTY) ? Ticker.start() : null;
 
-        static {
-            Thread ticker = new Thread(Ticker::run, "uuidv7-clock-ticker");
-            ticker.setDaemon(true);
-            ticker.start();
+        static long now() {
+            return CACHE == null ? System.currentTimeMillis() : CACHE.now();
+        }
+    }
+
+    static final class Ticker implements AutoCloseable {
+        private static final long STOPPED = Long.MIN_VALUE;
+        private final AtomicLong millis = new AtomicLong(System.currentTimeMillis());
+        final Thread thread;
+
+        private Ticker() {
+            thread = new Thread(null, this::run, "uuidv7-clock-ticker", 0, false);
+            thread.setContextClassLoader(null);
+            thread.setDaemon(true);
         }
 
-        private static void run() {
-            while (true) {
-                nowMillis = System.currentTimeMillis();
-                LockSupport.parkNanos(500_000L);
+        static Ticker start() {
+            Ticker ticker = new Ticker();
+            ticker.thread.start();
+            return ticker;
+        }
+
+        long now() {
+            long value = millis.get();
+            return value == STOPPED ? System.currentTimeMillis() : value;
+        }
+
+        private void run() {
+            try {
+                long previous = millis.get();
+                while (previous != STOPPED && !thread.isInterrupted()) {
+                    long next = System.currentTimeMillis();
+                    // Only this daemon updates time. Never overwrite a concurrent close.
+                    if (!millis.compareAndSet(previous, next)) {
+                        break;
+                    }
+                    previous = next;
+                    LockSupport.parkNanos(500_000L);
+                }
+            } finally {
+                millis.set(STOPPED);
+            }
+        }
+
+        @Override
+        public void close() {
+            if (millis.getAndSet(STOPPED) != STOPPED) {
+                thread.interrupt();
             }
         }
     }
@@ -456,9 +585,7 @@ public final class UUIDv7 {
     /**
      * Reflective probe for {@code Thread.isVirtual()} so the library can run on
      * Java 17 while still detecting virtual threads on Java 21+. The method
-     * handle is a JIT-time constant: on Java 17 the {@code null} check folds to
-     * {@code false}, on Java 21+ the {@code invokeExact} inlines to the plain
-     * flag test inside {@code Thread.isVirtual()}.
+     * handle is resolved once. Inlining depends on the runtime and call site.
      */
     private static final class VirtualThreads {
         static final MethodHandle IS_VIRTUAL = lookupIsVirtual();
@@ -513,7 +640,7 @@ public final class UUIDv7 {
         }
 
         static String nextString(long unixTsMs) {
-            return stripe().nextString(unixTsMs);
+            return stripe().format(unixTsMs, null, 0);
         }
 
         static void fill(long[] dst, int offset, int count, long unixTsMs) {
@@ -544,7 +671,7 @@ public final class UUIDv7 {
             return new UUID(msb, lsb);
         }
 
-        String nextString(long unixTsMs) {
+        private String format(long unixTsMs, byte[] dst, int offset) {
             long msb;
             long lsb;
             lock.lock();
@@ -555,7 +682,11 @@ public final class UUIDv7 {
             } finally {
                 lock.unlock();
             }
-            return toCanonicalString(msb, lsb);
+            if (dst == null) {
+                return toCanonicalString(msb, lsb);
+            }
+            writeAscii(msb, lsb, dst, offset);
+            return null;
         }
 
         void fill(long[] dst, int offset, int count, long unixTsMs) {
@@ -629,29 +760,95 @@ public final class UUIDv7 {
     static final class SecureStripe {
 
         final ReentrantLock lock = new ReentrantLock();
-        final SecureGeneratorState state = new SecureGeneratorState();
+        private final Condition refilled = lock.newCondition();
+        private final SecureGeneratorState state;
+        // Under lock: null while a single producer owns the detached buffer.
+        private byte[] spare = new byte[SecureGeneratorState.BUFFER_SIZE];
+        private boolean ready;
+
+        SecureStripe() {
+            this(new SecureGeneratorState());
+        }
+
+        SecureStripe(SecureGeneratorState state) {
+            this.state = state;
+        }
 
         UUID nextUnordered(long unixTsMs) {
-            lock.lock();
-            try {
-                return state.nextUnordered(unixTsMs);
-            } finally {
-                lock.unlock();
-            }
+            return generate(unixTsMs, true, null, 0);
         }
 
         UUID next(long unixTsMs) {
+            return generate(unixTsMs, false, null, 0);
+        }
+
+        // A null destination requests the object form. Snapshot both words
+        // under the same lock, then construct or write the result after release.
+        private UUID generate(long unixTsMs, boolean unordered, byte[] dst, int offset) {
             long msb;
             long lsb;
             lock.lock();
             try {
-                state.advance(unixTsMs);
-                msb = state.msb();
-                lsb = state.lsb();
+                if (state.position > SecureGeneratorState.BUFFER_SIZE - 2 * SecureGeneratorState.PAYLOAD_BYTES) {
+                    prepareEntropy(unixTsMs, unordered);
+                }
+                if (unordered) {
+                    int start = state.take(SecureGeneratorState.PAYLOAD_BYTES);
+                    msb = state.unorderedMsb(unixTsMs, start);
+                    lsb = state.unorderedLsb(start);
+                } else {
+                    state.advance(unixTsMs);
+                    msb = state.msb();
+                    lsb = state.lsb();
+                }
             } finally {
                 lock.unlock();
             }
-            return new UUID(msb, lsb);
+            if (dst == null) {
+                return new UUID(msb, lsb);
+            }
+            writeBytes(msb, lsb, dst, offset);
+            return null;
+        }
+
+        // Start the next block while callers can still use the current tail.
+        // Recheck the logical time and counter after every release of the lock.
+        private void prepareEntropy(long unixTsMs, boolean unordered) {
+            while (state.position > SecureGeneratorState.BUFFER_SIZE - 2 * SecureGeneratorState.PAYLOAD_BYTES) {
+                if (!ready && spare != null) {
+                    byte[] block = spare;
+                    spare = null;
+                    lock.unlock();
+                    boolean success = false;
+                    try {
+                        state.fillEntropy(block);
+                        success = true;
+                    } finally {
+                        lock.lock();
+                        spare = block;
+                        ready = success;
+                        refilled.signalAll();
+                    }
+                }
+                int required = SecureGeneratorState.PAYLOAD_BYTES;
+                if (!unordered && unixTsMs <= state.lastUnixTsMs) {
+                    // A counter rollover may also need a new seed.
+                    required = (state.increments == 1 ? 5 : 0)
+                            + (RAND_B_MASK - state.randB < 1024 ? SecureGeneratorState.PAYLOAD_BYTES : 0);
+                }
+                if (state.position <= SecureGeneratorState.BUFFER_SIZE - required) {
+                    return;
+                }
+                if (ready) {
+                    byte[] old = state.entropy;
+                    state.entropy = spare;
+                    state.position = 0;
+                    spare = old;
+                    ready = false;
+                    return;
+                }
+                refilled.awaitUninterruptibly();
+            }
         }
     }
 
@@ -660,19 +857,18 @@ public final class UUIDv7 {
      * are thread-confined, but compacting garbage collectors may relocate two
      * states from different threads onto the same 64-byte cache line, turning
      * every {@code randB} write into cross-core coherence traffic. The
-     * pre/post padding (56 bytes each) guarantees the hot fields never share a
-     * cache line with a neighboring object, regardless of heap layout. Field
-     * layout is reliable because the JVM never interleaves fields across
-     * classes in a hierarchy.
+     * padding (48 bytes before the state, 56 after) aims to reduce this risk.
+     * Field offsets, alignment and cache-line isolation are VM and hardware dependent.
      */
     abstract static class GeneratorStatePrePad {
-        long pp00, pp01, pp02, pp03, pp04, pp05, pp06;
+        long pp00, pp01, pp02, pp03, pp04, pp05;
     }
 
     abstract static class GeneratorStateFields extends GeneratorStatePrePad {
         long lastUnixTsMs = -1L;
         long splitMix64State;
-        int randA;
+        // An int can occupy the gap at offset 12 before the leading padding.
+        long randA;
         long randB;
     }
 
@@ -691,8 +887,8 @@ public final class UUIDv7 {
      * </ul>
      *
      * <p>The state is intentionally thread-confined. That removes the need for
-     * atomics or locks on the hot path and avoids cache-line contention between
-     * producers.</p>
+     * atomics or locks on the platform thread hot path. Virtual threads
+     * access a shared state only under its stripe lock.</p>
      */
     static final class GeneratorState extends GeneratorStateFields {
 
@@ -771,6 +967,11 @@ public final class UUIDv7 {
             if (count == 0) {
                 return;
             }
+            if (count == 1) {
+                advance(unixTsMs);
+                writeBytes(msb(), lsb(), dst, offset);
+                return;
+            }
             if (tryReserve(count, unixTsMs)) {
                 writeBatch(dst, offset, count, msb(), lsb() - (count - 1L));
                 return;
@@ -806,7 +1007,7 @@ public final class UUIDv7 {
          * headroom is always at least 2^60.</p>
          */
         private void reseed() {
-            randA = (int) nextLong() & RAND_A_MASK;
+            randA = nextLong() & RAND_A_MASK;
             randB = nextLong() & RAND_B_SEED_MASK;
         }
 
@@ -849,22 +1050,26 @@ public final class UUIDv7 {
      * <p>Entropy is fetched from the provider in 512-byte blocks and buffered,
      * which amortizes the provider cost and its internal lock over dozens of
      * UUIDs; the earlier design paid a full {@code nextLong()} round-trip per
-     * UUID and discarded 54 of the 64 bits on the increment path.</p>
+     * UUID. A payload consumes ten bytes and four increments share five
+     * bytes. Each draw reserves its entire slice before reading it.</p>
      */
     static final class SecureGeneratorState {
 
         private static final int BUFFER_SIZE = 512;
+        private static final int PAYLOAD_BYTES = 10;
 
-        private final SecureRandom secureRandom;
-        private final byte[] entropy = new byte[BUFFER_SIZE];
+        private SecureRandom secureRandom;
+        private byte[] entropy = new byte[BUFFER_SIZE];
         private int position = BUFFER_SIZE;
+        // A leading 1 marks the end, including for an all-zero group.
+        private long increments = 1;
 
         private long lastUnixTsMs = -1L;
         private int randA;
         private long randB;
 
         SecureGeneratorState() {
-            this(new SecureRandom());
+            // Initialize the provider on first use, outside stripe pool initialization.
         }
 
         SecureGeneratorState(SecureRandom secureRandom) {
@@ -879,10 +1084,24 @@ public final class UUIDv7 {
         }
 
         UUID nextUnordered(long unixTsMs) {
-            int randomA = (int) nextSecureLong() & RAND_A_MASK;
-            long randomB = nextSecureLong() & RAND_B_MASK;
-            return new UUID((unixTsMs << 16) | VERSION_BITS | randomA,
-                    VARIANT_BITS | randomB);
+            int offset = take(PAYLOAD_BYTES);
+            return new UUID(unorderedMsb(unixTsMs, offset), unorderedLsb(offset));
+        }
+
+        private long unorderedMsb(long unixTsMs, int offset) {
+            return (unixTsMs << 16) | VERSION_BITS | readRandA(offset);
+        }
+
+        private long unorderedLsb(int offset) {
+            return VARIANT_BITS | (readRandB(offset) & RAND_B_MASK);
+        }
+
+        private int readRandA(int offset) {
+            return ((entropy[offset] & 0x0f) << 8) | (entropy[offset + 1] & 0xff);
+        }
+
+        private long readRandB(int offset) {
+            return (long) LONG_BE.get(entropy, offset + 2);
         }
 
         /**
@@ -897,8 +1116,7 @@ public final class UUIDv7 {
 
         void advance(long unixTsMs) {
             if (unixTsMs > lastUnixTsMs) {
-                lastUnixTsMs = unixTsMs;
-                reseed();
+                reseed(unixTsMs);
             } else {
                 incrementCounter();
             }
@@ -917,9 +1135,12 @@ public final class UUIDv7 {
          * The counter seed keeps its two most significant bits clear per
          * RFC 9562 Section 6.2.
          */
-        private void reseed() {
-            randA = (int) nextSecureLong() & RAND_A_MASK;
-            randB = nextSecureLong() & RAND_B_SEED_MASK;
+        private void reseed(long unixTsMs) {
+            // A provider failure must leave the previous logical timestamp intact.
+            int offset = take(PAYLOAD_BYTES);
+            randA = readRandA(offset);
+            randB = readRandB(offset) & RAND_B_SEED_MASK;
+            lastUnixTsMs = unixTsMs;
         }
 
         /**
@@ -940,34 +1161,43 @@ public final class UUIDv7 {
                 if (lastUnixTsMs == TIMESTAMP_MASK) {
                     throw new IllegalStateException("UUIDv7 counter overflow at maximum representable timestamp");
                 }
-                lastUnixTsMs++;
-                reseed();
+                reseed(lastUnixTsMs + 1);
                 return;
             }
             randB += increment;
         }
 
-        private long nextSecureLong() {
-            if (position + 8 > BUFFER_SIZE) {
+        private int take(int bytes) {
+            if (position > BUFFER_SIZE - bytes) {
                 refill();
             }
-            long value = (long) LONG_BE.get(entropy, position);
-            position += 8;
-            return value;
+            int offset = position;
+            position += bytes;
+            return offset;
         }
 
         private int nextSecure10Bits() {
-            if (position + 2 > BUFFER_SIZE) {
-                refill();
+            long group = increments;
+            if (group == 1) {
+                int offset = take(5);
+                group = (1L << 40) | ((entropy[offset] & 0xffL) << 32)
+                        | Integer.toUnsignedLong((int) INT_BE.get(entropy, offset + 1));
             }
-            int value = (((entropy[position] & 0xFF) << 8) | (entropy[position + 1] & 0xFF)) & 0x03FF;
-            position += 2;
-            return value;
+            increments = group >>> 10;
+            return (int) group & 0x03ff;
         }
 
         private void refill() {
-            secureRandom.nextBytes(entropy);
+            position = BUFFER_SIZE; // Invalidate the tail even if the provider throws.
+            fillEntropy(entropy);
             position = 0;
+        }
+
+        private void fillEntropy(byte[] block) {
+            if (secureRandom == null) {
+                secureRandom = new SecureRandom();
+            }
+            secureRandom.nextBytes(block);
         }
     }
 }

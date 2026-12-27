@@ -4,39 +4,29 @@ import java.util.Objects;
 import java.util.UUID;
 
 /**
- * Single-threaded UUIDv7 generator instance.
+ * Caller-owned, non-cryptographic UUIDv7 generator for a single worker.
  *
- * <p>This class produces exactly the same RFC 9562-compliant values as
- * {@link UUIDv7#randomUUID()}, but the generator state is owned by the caller
- * instead of being looked up through a {@link ThreadLocal} on every call.
- * For code that already confines work to a single thread — event-loop
- * handlers, actors, partitioned consumers — this removes the per-call
- * thread-local map probe from the hot path.</p>
+ * <p><strong>Instances are not thread-safe.</strong> Confine each instance
+ * to one thread or synchronize all access externally. Concurrent use
+ * without synchronization can produce duplicates or break ordering.
+ * For thread-safe static generation, use {@link UUIDv7#randomUUID()}.</p>
  *
- * <p><strong>Instances are NOT thread-safe.</strong> Each instance must be
- * confined to a single thread, or all access must be externally synchronized.
- * Sharing an instance across threads without synchronization can produce
- * duplicate or non-monotonic values. When in doubt, use the static
- * {@link UUIDv7#randomUUID()} API, which is always safe.</p>
+ * <p>Each instance owns one fast sequence, separate from other instances
+ * and the static factories. All output methods advance that sequence.
+ * Successive values strictly increase in unsigned byte order, including
+ * during clock rollback. Counter overflow advances the logical time by
+ * one millisecond. This class uses the clock configured by
+ * {@link UUIDv7#CACHED_CLOCK_PROPERTY}.</p>
  *
- * <p>Values produced by one instance are strictly increasing, including when
- * multiple UUIDs are created within the same millisecond and when the wall
- * clock moves backwards.</p>
- *
- * <p>Example usage:</p>
  * <pre>{@code
- * // one generator per event-loop thread / partition
  * UUIDv7Generator generator = UUIDv7Generator.create();
- *
- * UUID id = generator.next();
- * String key = generator.nextString();
- *
- * long[] batch = new long[2 * 1024];
- * generator.fill(batch, 0, 1024); // zero allocations
+ * UUID first = generator.next();
+ * byte[] batch = new byte[16 * 64];
+ * generator.fill(batch, 0, 64);
+ * String last = generator.nextString();
  * }</pre>
  *
  * @see UUIDv7
- * @see <a href="https://www.rfc-editor.org/rfc/rfc9562.html">RFC 9562</a>
  */
 public final class UUIDv7Generator {
 
@@ -47,34 +37,33 @@ public final class UUIDv7Generator {
     }
 
     /**
-     * Creates a new independently seeded generator.
+     * Creates a separate fast sequence. Reuse the instance across calls
+     * to preserve its ordering and avoid repeated initialization.
      *
-     * @return a new generator instance; the instance is not thread-safe
+     * @return a new generator for use by a single caller
      */
     public static UUIDv7Generator create() {
         return new UUIDv7Generator(UUIDv7.newGeneratorState());
     }
 
     /**
-     * Generates the next UUIDv7.
+     * Generates the next UUIDv7 in this instance's sequence.
      *
-     * @return a new RFC 9562-compliant UUIDv7, strictly greater than the
-     *         previous value produced by this instance
-     * @throws IllegalStateException if the system time exceeds the representable
-     *         48-bit UUIDv7 timestamp range
+     * @return a new UUIDv7
+     * @throws IllegalStateException if the timestamp exceeds 48 bits or the
+     *                               counter overflows at the maximum timestamp
      */
     public UUID next() {
         return state.next(UUIDv7.currentUnixTimestamp());
     }
 
     /**
-     * Generates the next UUIDv7 and returns its canonical 36-character string
-     * form through the JDK UUID formatter.
+     * Generates the next UUIDv7 and formats it with {@link UUID#toString()}.
      *
-     * @return the canonical lowercase hexadecimal representation of a new
-     *         RFC 9562-compliant UUIDv7
-     * @throws IllegalStateException if the system time exceeds the representable
-     *         48-bit UUIDv7 timestamp range
+     * @return a canonical 36-character lowercase UUID string including hyphens
+     * @throws IllegalStateException if the timestamp exceeds 48 bits or the
+     *                               counter overflows at the maximum timestamp
+     * @see #nextAscii(byte[], int)
      */
     public String nextString() {
         state.advance(UUIDv7.currentUnixTimestamp());
@@ -82,19 +71,44 @@ public final class UUIDv7Generator {
     }
 
     /**
-     * Generates {@code count} UUIDv7 values into {@code dst} as
-     * {@code (mostSignificantBits, leastSignificantBits)} pairs, starting at
-     * {@code offset}. Writes {@code 2 * count} longs and allocates nothing.
-     * The wall clock is read once for the whole batch and values are strictly
-     * increasing within the batch.
+     * Writes the next UUIDv7 directly as 36 lowercase ASCII bytes,
+     * including hyphens, without a terminator. Checks the destination
+     * range before advancing the sequence.
      *
      * @param dst    destination array
-     * @param offset index of the first long written
+     * @param offset index of the first byte to write
+     * @throws NullPointerException      if {@code dst} is null
+     * @throws IndexOutOfBoundsException if the 36-byte range is outside {@code dst}
+     * @throws IllegalStateException     if the timestamp exceeds 48 bits or the
+     *                                   counter overflows at the maximum timestamp
+     * @see UUIDv7#writeAscii(UUID, byte[], int)
+     * @since 1.4.0
+     */
+    public void nextAscii(byte[] dst, int offset) {
+        Objects.checkFromIndexSize(offset, 36, dst.length);
+        state.advance(UUIDv7.currentUnixTimestamp());
+        UUIDv7.writeAscii(state.msb(), state.lsb(), dst, offset);
+    }
+
+    /**
+     * Writes {@code count} successive values from this instance as
+     * pairs of longs, most significant bits first. The offset counts longs.
+     * Each pair can be passed directly to {@link UUID#UUID(long, long)}.
+     *
+     * <p>A nonempty batch reads the clock once. A zero count checks the
+     * offset and leaves the sequence unchanged. If the logical timestamp
+     * range runs out mid-batch, a prefix may already have been written.</p>
+     *
+     * @param dst    destination array
+     * @param offset index of the first long to write
      * @param count  number of UUIDs to generate
-     * @throws IndexOutOfBoundsException if the range
-     *         {@code [offset, offset + 2 * count)} is not within {@code dst}
-     * @throws IllegalStateException if the system time exceeds the representable
-     *         48-bit UUIDv7 timestamp range
+     * @throws NullPointerException      if {@code dst} is null
+     * @throws ArithmeticException       if {@code 2 * count} overflows an {@code int}
+     * @throws IndexOutOfBoundsException if {@code count} is negative or the
+     *                                   range {@code [offset, offset + 2 * count)} is outside {@code dst}
+     * @throws IllegalStateException     if the timestamp exceeds 48 bits or the
+     *                                   counter overflows at the maximum timestamp
+     * @see #fill(byte[], int, int)
      */
     public void fill(long[] dst, int offset, int count) {
         Objects.checkFromIndexSize(offset, Math.multiplyExact(count, 2), dst.length);
@@ -105,19 +119,24 @@ public final class UUIDv7Generator {
     }
 
     /**
-     * Generates {@code count} UUIDv7 values into {@code dst} in the RFC 9562
-     * big-endian binary layout (16 bytes per UUID), starting at {@code offset}.
-     * Writes {@code 16 * count} bytes and allocates nothing. The wall clock is
-     * read once for the whole batch and values are strictly increasing within
-     * the batch.
+     * Writes {@code count} successive values from this instance as
+     * 16-byte big-endian records. The offset counts bytes.
+     * Use {@code count = 1} for a single binary UUID.
+     *
+     * <p>A nonempty batch reads the clock once. A zero count checks the
+     * offset and leaves the sequence unchanged. If the logical timestamp
+     * range runs out mid-batch, a prefix may already have been written.</p>
      *
      * @param dst    destination array
-     * @param offset index of the first byte written
+     * @param offset index of the first byte to write
      * @param count  number of UUIDs to generate
-     * @throws IndexOutOfBoundsException if the range
-     *         {@code [offset, offset + 16 * count)} is not within {@code dst}
-     * @throws IllegalStateException if the system time exceeds the representable
-     *         48-bit UUIDv7 timestamp range
+     * @throws NullPointerException      if {@code dst} is null
+     * @throws ArithmeticException       if {@code 16 * count} overflows an {@code int}
+     * @throws IndexOutOfBoundsException if {@code count} is negative or the
+     *                                   range {@code [offset, offset + 16 * count)} is outside {@code dst}
+     * @throws IllegalStateException     if the timestamp exceeds 48 bits or the
+     *                                   counter overflows at the maximum timestamp
+     * @see #fill(long[], int, int)
      */
     public void fill(byte[] dst, int offset, int count) {
         Objects.checkFromIndexSize(offset, Math.multiplyExact(count, 16), dst.length);

@@ -1,11 +1,8 @@
 package io.github.robsonkades.uuidv7;
 
-import org.junit.jupiter.api.Assumptions;
-import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.Timeout;
-
 import java.lang.reflect.Method;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
@@ -18,12 +15,81 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class UUIDv7Test {
+
+    @Test
+    void encodesExistingValuesWithoutTouchingNeighboringBytes() {
+        for (UUID uuid : List.of(
+                new UUID(0, 0), new UUID(-1, -1),
+                UUID.fromString("017f22e2-79b0-7cc3-98c4-dc0c0c07398f"),
+                UUID.fromString("01234567-89ab-cdef-fedc-ba9876543210")
+        )) {
+            byte[] dst = new byte[54];
+            UUIDv7.writeBytes(uuid, dst, 1);
+            UUIDv7.writeAscii(uuid, dst, 17);
+            byte[] expected = ByteBuffer.allocate(54).position(1)
+                    .putLong(uuid.getMostSignificantBits()).putLong(uuid.getLeastSignificantBits())
+                    .put(uuid.toString().getBytes(StandardCharsets.US_ASCII)).array();
+            assertArrayEquals(expected, dst);
+        }
+    }
+
+    @Test
+    void outputBoundsAreCheckedBeforeAnyWrite() {
+        byte[] dst = new byte[36];
+        for (int offset : new int[]{-1, 21, Integer.MAX_VALUE}) {
+            assertThrows(IndexOutOfBoundsException.class, () -> UUIDv7.writeBytes(new UUID(-1, -1), dst, offset));
+            assertThrows(IndexOutOfBoundsException.class, () -> UUIDv7.writeAscii(new UUID(-1, -1), dst, offset));
+            assertThrows(IndexOutOfBoundsException.class, () -> UUIDv7.randomUUIDAscii(dst, offset));
+            assertThrows(IndexOutOfBoundsException.class, () -> UUIDv7.secureMonotonicUUID(dst, offset));
+            assertThrows(IndexOutOfBoundsException.class, () -> UUIDv7.secureUnorderedUUID(dst, offset));
+        }
+        assertArrayEquals(new byte[36], dst);
+    }
+
+    @Test
+    @Timeout(10)
+    void tickerStopsOnCloseOrInterruptionAndDisablesInheritance() throws Exception {
+        AtomicBoolean inherited = new AtomicBoolean();
+        InheritableThreadLocal<String> context = new InheritableThreadLocal<>() {
+            @Override
+            protected String childValue(String parentValue) {
+                inherited.set(true);
+                return parentValue;
+            }
+        };
+        context.set("request");
+        try {
+            for (boolean interrupt : new boolean[]{false, true}) {
+                try (UUIDv7.Ticker ticker = UUIDv7.Ticker.start()) {
+                    assertFalse(inherited.get());
+                    assertNull(ticker.thread.getContextClassLoader());
+                    if (interrupt) {
+                        ticker.thread.interrupt();
+                    } else {
+                        ticker.close();
+                    }
+                    ticker.thread.join(2000);
+                    assertFalse(ticker.thread.isAlive());
+                    assertTrue(ticker.now() > 0);
+                }
+            }
+        } finally {
+            context.remove();
+        }
+    }
 
     @Test
     void shouldMatchRfc9562TestVector() {
@@ -153,8 +219,10 @@ class UUIDv7Test {
         for (long unixTsMs = 1_000L; unixTsMs < 1_064L; unixTsMs++) {
             UUID uuid = state.next(unixTsMs);
             assertEquals(unixTsMs, UUIDv7.extractUnixTimestamp(uuid));
-            assertTrue(UUIDv7.extractRandB(uuid) <= UUIDv7.RAND_B_SEED_MASK,
-                    "freshly seeded rand_b must keep its two most significant bits clear");
+            assertTrue(
+                    UUIDv7.extractRandB(uuid) <= UUIDv7.RAND_B_SEED_MASK,
+                    "freshly seeded rand_b must keep its two most significant bits clear"
+            );
         }
     }
 
@@ -229,8 +297,10 @@ class UUIDv7Test {
     void canonicalStringShouldMatchJdkFormatting() {
         UUID uuid = UUIDv7.assemble(1_645_557_742_000L, 0x0CC3, 0x18C4DC0C0C07398FL);
 
-        assertEquals(uuid.toString(),
-                UUIDv7.toCanonicalString(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits()));
+        assertEquals(
+                uuid.toString(),
+                UUIDv7.toCanonicalString(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits())
+        );
     }
 
     @Test
